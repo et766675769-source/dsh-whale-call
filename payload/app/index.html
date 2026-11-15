@@ -412,8 +412,46 @@ function pickMime() {
 }
 
 // ---------- 发一轮 ----------
-async function send(blob) {
-  if (busy) { hint.textContent = '上一句还没回完，这句先跳过'; return }
+// 队列：她正在想/正在说的时候，新的一句话先排队，处理完自动接着发，不再被丢掉
+const turnQueue = []
+let draining = false
+let segBusy = false
+
+function send(blob) {
+  turnQueue.push(blob)
+  updateQueueHint()
+  drainQueue()
+}
+
+function updateQueueHint() {
+  if (turnQueue.length > 0) hint.textContent = '还有 ' + turnQueue.length + ' 句排队，边听边处理'
+}
+
+async function drainQueue() {
+  if (draining) return
+  draining = true
+  while (turnQueue.length) {
+    const next = turnQueue.shift()
+    updateQueueHint()
+    // 等她把上一句说完再发下一句，避免两句语音叠在一起
+    await waitPlaybackDone()
+    try { await runTurn(next) } catch { /* 单句失败不阻塞后续 */ }
+  }
+  draining = false
+}
+
+function waitPlaybackDone() {
+  return new Promise((resolve) => {
+    const t0 = Date.now()
+    const tick = () => {
+      if (!current || Date.now() - t0 > 30000) resolve()
+      else setTimeout(tick, 200)
+    }
+    tick()
+  })
+}
+
+async function runTurn(blob) {
   busy = true
   ptt.disabled = true
   setState('她在听…')
@@ -500,6 +538,10 @@ const HANGOVER_RMS = 0.012   // 低于它开始计静音
 const HANGOVER_MS = 800      // 静音多久算说完
 const ARM_TIMEOUT_MS = 600   // 预备后这么久没确认，丢弃重来
 const MIN_SPEECH_MS = 350    // 有效语音下限
+// —— 分段：一句话太长时按「句中短停顿」切段，不等整段说完 ——
+const SOFT_SPLIT_MS = 320    // 静音超过它就可能是句间停顿
+const MIN_SEGMENT_MS = 1500  // 一段至少 1.5 秒才允许切
+const MAX_SEGMENT_MS = 8000  // 单段最长 8 秒，到点强制切，避免一口气说完憋成一大坨
 
 let armedAt = 0
 
@@ -512,7 +554,7 @@ async function ensureStream() {
 }
 
 function armRecorder() {
-  if (vadRec) return
+  if (vadRec || segBusy) return
   uttChunks = []
   try {
     vadRec = new MediaRecorder(vadStream, { mimeType: pickMime() })
@@ -545,7 +587,9 @@ function confirmSpeech() {
   hint.textContent = '说完停顿一下就自动发送'
 }
 
-function finishUtterance() {
+function finishUtterance(mode) {
+  const splitting = mode === 'split'
+  segBusy = true
   inSpeech = false
   listenBtn.classList.remove('hearing')
   const r = vadRec
@@ -555,22 +599,35 @@ function finishUtterance() {
   // 注意：这里不能先把 uttChunks 换成新数组。stop() 时会再抛最后一块，
   // ondataavailable 推的还是 uttChunks 这个变量指向的数组——换掉就把尾音弄丢了。
   const parts = uttChunks
-  if (!r) { uttChunks = []; return }
+  if (!r) { uttChunks = []; segBusy = false; return }
   r.onstop = () => {
     uttChunks = []
-    if (dur < MIN_SPEECH_MS) { setState(listening ? '聆听中' : '待命'); hint.textContent = '太短了，没发送'; return }
+    const tooShort = dur < (splitting ? 800 : MIN_SPEECH_MS)
     const blob = new Blob(parts, { type: 'audio/webm' })
-    if (blob.size < 1500) { setState(listening ? '聆听中' : '待命'); hint.textContent = '太短了，没发送'; return }
-    send(blob)
+    if (!tooShort && blob.size >= 1500) send(blob)
+    if (splitting) {
+      // 切段后立刻接着录下一段：说话中间那口气不算丢
+      segBusy = false
+      inSpeech = true
+      uttStart = Date.now()
+      silenceMs = 0
+      listenBtn.classList.add('hearing')
+      armRecorder()
+      setState('接着听…')
+      return
+    }
+    segBusy = false
+    setState(listening ? '聆听中' : '待命')
+    if (tooShort) hint.textContent = '太短了，没发送'
   }
-  try { r.stop() } catch { setState(listening ? '聆听中' : '待命') }
+  try { r.stop() } catch { segBusy = false; setState(listening ? '聆听中' : '待命') }
 }
 
 function vadTick() {
   if (!analyser) return
-  // 她正在想 / 正在放语音时不做检测：否则麦克风会把她自己的声音当我说的话，
-  // 一路循环下去（回声消除只是减轻，不能完全避免）。
-  if (busy || current) {
+  // 只有「她正在放语音」时才停检测（否则麦克风会把她自己的声音当我说的话）。
+  // 她只是在想（busy）时继续听：新句子进队列，处理完自动接上。
+  if (current) {
     onsetMs = 0
     silenceMs = 0
     if (!inSpeech && vadRec) disarmRecorder()
@@ -599,7 +656,10 @@ function vadTick() {
   } else {
     if (rms > HANGOVER_RMS) silenceMs = 0
     else silenceMs += 60
-    if (silenceMs >= HANGOVER_MS) finishUtterance()
+    const segMs = Date.now() - uttStart
+    // 整句说完 → 正常发送；句中喘气够长或一段太长 → 先切一段送走，接着录
+    if (silenceMs >= HANGOVER_MS) finishUtterance('end')
+    else if ((silenceMs >= SOFT_SPLIT_MS && segMs >= MIN_SEGMENT_MS) || segMs >= MAX_SEGMENT_MS) finishUtterance('split')
   }
 }
 
