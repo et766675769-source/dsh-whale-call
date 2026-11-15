@@ -469,6 +469,14 @@ async function runTurn(blob) {
   }
   if (r.heard) addRow('me', r.heard)
   if (r.reply) addRow('her', r.reply)
+  if (r.delivered === 'qq') {
+    // 开关打开：回复已经发到 QQ，这里只留一行提示
+    addRow('sys', '（回复已发到 QQ）')
+    hint.textContent = '回复已发到 QQ'
+    setState(listening ? '聆听中' : '待命')
+    playAnim(SPEAK)
+    return
+  }
   hint.textContent = '用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's'
   setState(listening ? '聆听中' : '待命')
   if (r.voice && r.voice.data) playVoice(r.voice.data)
@@ -1510,6 +1518,13 @@ async function feed(dish) {
     })
   } catch { /* 记忆模块关着就算了 */ }
   if (r.reply) addRow('her', r.reply)
+  if (r.delivered === 'qq') {
+    addRow('sys', '（这轮回复已发到 QQ）')
+    hint.textContent = '回复已发到 QQ'
+    setState(listening ? '聆听中' : '待命')
+    playAnim(SPEAK)
+    return
+  }
   setState(listening ? '聆听中' : '待命')
   if (r.voice && r.voice.data) playVoice(r.voice.data)
   else playAnim(SPEAK)

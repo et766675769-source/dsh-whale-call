@@ -37,11 +37,12 @@ export default {
   version: '0.1.0',
   api: 1,
   description: '桌面语音小窗的后端：语音转文字 → 她回话 → 合成语音（说话记录不发到 QQ）',
-  defaults: { enabled: true, timeoutSec: 150, withVoice: true },
+  defaults: { enabled: true, timeoutSec: 150, withVoice: true, replyToQQ: false },
   settings: [
     { key: 'enabled', label: '开启语音对话', type: 'switch' },
     { key: 'timeoutSec', label: '等她回复的超时(秒)', type: 'number', min: 30, max: 600, step: 10 },
     { key: 'withVoice', label: '回复同时合成语音', type: 'switch' },
+    { key: 'replyToQQ', label: '回复发到 QQ（不在面板显示）', type: 'switch' },
   ],
 
   setup(api) {
@@ -681,6 +682,25 @@ export default {
           state.lastUser = heard
           const reply = await ask(heard)
           logToChatlog(heard, reply)   // 写进聊天日志，夜间整理器才会把它变成长期记忆
+
+          // 开关打开时：回复投到 QQ 私聊，不再回给面板
+          if (cfg().replyToQQ) {
+            const owner = String(api.config?.()?.ownerQQ || '')
+            const hub = api.core?.hub
+            if (owner && hub && typeof hub.deliver === 'function') {
+              try {
+                await hub.deliver('private:' + owner, reply, { userText: heard })
+                state.lastReply = reply
+                state.lastAt = Date.now()
+                return { ok: true, heard, reply: '', delivered: 'qq', audioBytes: audioIn, ms: Date.now() - t0 }
+              } catch (error) {
+                log.warn('[voice-lab] 回复发 QQ 失败，改回面板：' + String(error?.message || error))
+              }
+            } else {
+              log.warn('[voice-lab] replyToQQ 已开，但拿不到主人 QQ 或 hub，改回面板')
+            }
+          }
+
           const voice = await speak(reply)
           return {
             ok: true,

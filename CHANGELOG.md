@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+**新增「回复发到 QQ」开关**
+
+- 模块设置新增 `replyToQQ`（switch，默认关）：开启后回复用 `hub.deliver('private:<主人QQ>')` 发到 QQ 私聊，不再回面板
+- 面板侧：收到 `delivered: 'qq'` 时只加一行「（回复已发到 QQ）」，不播语音
+- 拿不到主人 QQ / hub，或发送失败时自动退回面板模式，并记 warning
+- 实测：
+  - 开启 → `/turn` 返回 `delivered=qq`、`reply` 为空，模块日志出现 `[OneBot] 私聊 766675769 | 发送：…`
+  - 关闭 → 回复回到面板（`delivered` 空、`reply` 有内容）
+- 注意：`config.ext['voice-lab']` 是**内存配置**，直接改 `config.json` 不会生效，需走 `POST /aurabot/api/save` 或面板开关
+
 ## 0.6.0
 
 **非语音声音识别：猫叫 / 音乐 / 环境声也能听懂个大概**
