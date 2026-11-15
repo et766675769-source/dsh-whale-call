@@ -134,6 +134,209 @@ export default {
       return text ? String(text).trim() : ''
     }
 
+    // ---------- 非语音声音识别（猫咪叫 / 音乐 / 环境声） ----------
+    // 没有音频模型可用，这里用声学特征 + 规则：
+    //   · 谐波度（自相关峰值）区分「有音高的声音」和「噪声」
+    //   · 音高均值/波动 + 分段时长 区分 持续音（音乐/唱）和 短促高音（猫叫这类）
+    //   · 频谱平坦度 区分 噪声（风声/敲击）和 乐音
+    // 目标不是百分百准确，而是「至少知道这不是说话，并能描述像什么」。
+
+    /** 读 16k 单声道 16bit WAV 的 PCM */
+    function wavToFloat(wavBuf) {
+      const buf = Buffer.from(wavBuf)
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+      let off = 12
+      let dataOff = -1
+      let dataLen = 0
+      while (off + 8 <= buf.length) {
+        const id = buf.toString('ascii', off, off + 4)
+        const size = dv.getUint32(off + 4, true)
+        if (id === 'data') { dataOff = off + 8; dataLen = size; break }
+        off += 8 + size + (size % 2)
+      }
+      if (dataOff < 0) return null
+      const n = Math.min(dataLen, buf.length - dataOff) >> 1
+      const out = new Float32Array(n)
+      for (let i = 0; i < n; i++) out[i] = dv.getInt16(dataOff + i * 2, true) / 32768
+      return out
+    }
+
+    /** 原地 radix-2 FFT */
+    function fft(re, im) {
+      const n = re.length
+      for (let i = 1, j = 0; i < n; i++) {
+        let bit = n >> 1
+        for (; j & bit; bit >>= 1) j ^= bit
+        j ^= bit
+        if (i < j) { [re[i], re[j]] = [re[j], re[i]];[im[i], im[j]] = [im[j], im[i]] }
+      }
+      for (let len = 2; len <= n; len <<= 1) {
+        const ang = -2 * Math.PI / len
+        const wr = Math.cos(ang)
+        const wi = Math.sin(ang)
+        for (let i = 0; i < n; i += len) {
+          let cr = 1
+          let ci = 0
+          for (let k = 0; k < len / 2; k++) {
+            const ur = re[i + k]
+            const ui = im[i + k]
+            const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci
+            const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr
+            re[i + k] = ur + vr
+            im[i + k] = ui + vi
+            re[i + k + len / 2] = ur - vr
+            im[i + k + len / 2] = ui - vi
+            const ncr = cr * wr - ci * wi
+            ci = cr * wi + ci * wr
+            cr = ncr
+          }
+        }
+      }
+    }
+
+    /** 逐帧特征 → 汇总 */
+    function analyzePcm(x, rate = 16000) {
+      const N = 512
+      const hop = 256
+      const frames = Math.max(1, Math.floor((x.length - N) / hop))
+      const win = new Float32Array(N)
+      for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1))
+
+      const rmsArr = []
+      const flatArr = []
+      const centArr = []
+      const pitchArr = []
+      const harmArr = []
+
+      for (let f = 0; f < frames; f++) {
+        const base = f * hop
+        let sum = 0
+        for (let i = 0; i < N; i++) { const v = x[base + i]; sum += v * v }
+        const rms = Math.sqrt(sum / N)
+        rmsArr.push(rms)
+
+        // 频谱
+        const re = new Float32Array(N)
+        const im = new Float32Array(N)
+        for (let i = 0; i < N; i++) re[i] = x[base + i] * win[i]
+        fft(re, im)
+        let logSum = 0
+        let linSum = 0
+        let centNum = 0
+        let centDen = 0
+        for (let k = 1; k < N / 2; k++) {
+          const p = re[k] * re[k] + im[k] * im[k] + 1e-12
+          logSum += Math.log(p)
+          linSum += p
+          centNum += p * k
+          centDen += p
+        }
+        const flat = Math.exp(logSum / (N / 2 - 1)) / (linSum / (N / 2 - 1) + 1e-12)
+        flatArr.push(flat)
+        centArr.push(centDen > 0 ? (centNum / centDen) * (rate / N) : 0)
+
+        // 自相关基频（只做谐波度 + 音高）
+        if (f % 2 === 0) {
+          let best = 0
+          let bestLag = 0
+          const maxLag = Math.min(320, x.length - base - 1)
+          const minLag = 16
+          for (let lag = minLag; lag <= maxLag; lag += 1) {
+            let s = 0
+            let e1 = 0
+            let e2 = 0
+            for (let i = 0; i < N - 16; i++) {
+              const a = x[base + i]
+              const b = x[base + i + lag]
+              s += a * b
+              e1 += a * a
+              e2 += b * b
+            }
+            const norm = s / (Math.sqrt(e1 * e2) + 1e-12)
+            if (norm > best) { best = norm; bestLag = lag }
+          }
+          harmArr.push(best)
+          pitchArr.push(bestLag ? rate / bestLag : 0)
+        }
+      }
+
+      const maxRms = Math.max(...rmsArr)
+      const active = rmsArr.map((v) => v > Math.max(maxRms * 0.18, 0.004))
+      const activeCount = active.filter(Boolean).length
+
+      // 连续有声段
+      const segs = []
+      let start = -1
+      for (let i = 0; i < active.length; i++) {
+        if (active[i] && start < 0) start = i
+        if ((!active[i] || i === active.length - 1) && start >= 0) {
+          const end = active[i] ? i : i - 1
+          segs.push(((end - start + 1) * hop) / rate)
+          start = -1
+        }
+      }
+
+      const mean = (a) => a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0
+      const std = (a) => {
+        if (a.length < 2) return 0
+        const m = mean(a)
+        return Math.sqrt(a.reduce((s, v) => s + (v - m) * (v - m), 0) / a.length)
+      }
+
+      const idx = []
+      for (let i = 0; i < active.length; i++) if (active[i]) idx.push(i)
+      const idxPitch = idx.map((i) => pitchArr[Math.floor(i / 2)] || 0).filter((v) => v > 0)
+      const idxHarm = idx.map((i) => harmArr[Math.floor(i / 2)] || 0)
+
+      return {
+        duration: x.length / rate,
+        activeRatio: activeCount / active.length,
+        rmsMean: mean(rmsArr),
+        flatness: mean(flatArr.filter((_, i) => active[i])),
+        centroid: mean(centArr.filter((_, i) => active[i])),
+        pitchMean: mean(idxPitch),
+        pitchStd: std(idxPitch),
+        harmonicity: mean(idxHarm),
+        segs: segs.filter((d) => d > 0.05),
+      }
+    }
+
+    /** 给一段「不是说话」的音频起一个她能理解的名字 */
+    function describeSound(wavBuf) {
+      try {
+        const x = wavToFloat(wavBuf)
+        if (!x || x.length < 4000) return ''
+        const f = analyzePcm(x)
+        if (f.activeRatio < 0.08) return '（一段几乎无声的录音）'
+        const pitchCV = f.pitchMean > 0 ? f.pitchStd / f.pitchMean : 1
+        const avgSeg = f.segs.length ? f.segs.reduce((s, v) => s + v, 0) / f.segs.length : f.duration
+
+        let kind = '说不清的声响'
+        // 先判「短促高音」：猫叫这类是 0.3~1.2 秒的断续高音，不能先被「音乐」规则吃掉
+        if (f.harmonicity > 0.45 && f.pitchMean > 400 && f.segs.length >= 2 && avgSeg < 1.3) {
+          kind = '像猫叫这类的短促高音'
+        } else if (f.harmonicity > 0.6 && f.duration > 1.2 && f.segs.length <= 2 && f.flatness < 0.45) {
+          kind = '音乐或持续的乐音'
+        } else if (f.flatness > 0.5) {
+          kind = '环境噪声（风声、摩擦、敲击一类）'
+        } else if (f.harmonicity > 0.45) {
+          kind = '有音高的声音（可能是乐器或哼唱）'
+        }
+
+        const bits = [
+          '（不是说话声：' + kind,
+          '时长 ' + f.duration.toFixed(1) + ' 秒',
+        ]
+        if (f.pitchMean > 30) bits.push('主频约 ' + Math.round(f.pitchMean) + 'Hz')
+        if (f.segs.length) bits.push('分成 ' + f.segs.length + ' 段，每段约 ' + avgSeg.toFixed(2) + ' 秒')
+        if (f.harmonicity) bits.push('谐波度 ' + f.harmonicity.toFixed(2))
+        return bits.join('，') + '）'
+      } catch (error) {
+        log.debug('[voice-lab] 声音分析失败：' + String(error?.message || error))
+        return ''
+      }
+    }
+
     /** 这个伪会话的 chat 描述：userId 用主人 QQ，记忆才认得「对方」是谁。 */
     function chatOf() {
       const owner = String(api.config?.()?.ownerQQ || '')
@@ -466,7 +669,14 @@ export default {
             audioIn = wav.length
             heard = await transcribe(wav)
             try { fs.unlinkSync(tmp) } catch { /* 忽略 */ }
-            if (!heard) return { ok: false, message: '没听清，再说一次？' }
+            // 转不出文字、或只认出 1~2 个字（多半是音乐/叫声被硬转成乱码）：
+            // 听听像什么，能描述就交给她；描述不出来才说没听清
+            if (!heard || heard.length <= 2) {
+              const desc = describeSound(wav)
+              const confident = desc && !desc.includes('说不清的声响') && !desc.includes('几乎无声')
+              if (confident) heard = desc
+              else if (!heard) return { ok: false, message: '没听清，再说一次？' }
+            }
           }
           state.lastUser = heard
           const reply = await ask(heard)
@@ -488,6 +698,23 @@ export default {
         } finally {
           state.busy = false
         }
+      })
+
+      /** 只做声音分析，不叫她（调试/验证用）：返回这段音频「像什么」 */
+      api.route('/analyze', async (req) => {
+        const body = await readJson(req)
+        const b64 = String(body.audio || '')
+        if (!b64) return { ok: false, message: '没有音频' }
+        const ext = String(body.ext || 'webm').replace(/[^a-z0-9]/gi, '') || 'webm'
+        const tmp = api.dataDir('probe.' + ext)
+        const wavTmp = api.dataDir('probe-16k.wav')
+        fs.writeFileSync(tmp, Buffer.from(b64, 'base64'))
+        const wav = await toWav16k(tmp, wavTmp)
+        try { fs.unlinkSync(tmp) } catch { /* 忽略 */ }
+        let heard = ''
+        try { heard = await transcribe(wav) } catch { /* 识别不可用就跳过 */ }
+        const described = describeSound(wav)
+        return { ok: true, bytes: wav.length, asr: heard, described }
       })
     } catch (error) {
       log.debug('[voice-lab] 挂路由失败：' + String(error?.message || error))
