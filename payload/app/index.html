@@ -539,8 +539,8 @@ const HANGOVER_MS = 800      // 静音多久算说完
 const ARM_TIMEOUT_MS = 600   // 预备后这么久没确认，丢弃重来
 const MIN_SPEECH_MS = 350    // 有效语音下限
 // —— 分段：一句话太长时按「句中短停顿」切段，不等整段说完 ——
-const SOFT_SPLIT_MS = 320    // 静音超过它就可能是句间停顿
-const MIN_SEGMENT_MS = 1500  // 一段至少 1.5 秒才允许切
+const SOFT_SPLIT_MS = 900    // 静音超过它才算「句间停顿」（太小会把正常换气切成碎片）
+const MIN_SEGMENT_MS = 4000  // 一段至少 2.5 秒才允许切
 const MAX_SEGMENT_MS = 8000  // 单段最长 8 秒，到点强制切，避免一口气说完憋成一大坨
 
 let armedAt = 0
