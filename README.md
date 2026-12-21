@@ -231,7 +231,7 @@ const HANGOVER_MS = 800    // 停多久算说完
 
 ## License
 
-MIT
+本项目采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。Anthropic 及第 2 条列明的其他排除对象不享有本许可授予的权利。再分发、再授权和衍生作品须保留该限制。
 
 ---
 
